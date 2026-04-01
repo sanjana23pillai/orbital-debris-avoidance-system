@@ -1,14 +1,22 @@
-const REQUEST_TIMEOUT_MS = 5000;
+const REQUEST_TIMEOUT_MS = 12000;
 
 function candidateBases() {
   if (typeof window === 'undefined') {
     return [''];
   }
-  const localBackend = 'http://localhost:8000';
-  if (window.location.port === '8000') {
-    return [''];
+  const candidates = [];
+  const protocol = window.location.protocol || 'http:';
+  const hostname = window.location.hostname || 'localhost';
+
+  if (window.location.port !== '8000') {
+    candidates.push(`${protocol}//${hostname}:8000`);
+    candidates.push('http://127.0.0.1:8000');
+    candidates.push('http://localhost:8000');
   }
-  return ['', localBackend];
+
+  candidates.push('');
+
+  return [...new Set(candidates)];
 }
 
 export async function apiFetchJson(path, options = {}) {
@@ -24,6 +32,10 @@ export async function apiFetchJson(path, options = {}) {
       });
       if (!response.ok) {
         throw new Error(`Request failed: ${response.status}`);
+      }
+      const contentType = response.headers.get('content-type') || '';
+      if (!contentType.toLowerCase().includes('application/json')) {
+        throw new Error(`Non-JSON response from ${base || 'same-origin'}${path}`);
       }
       return await response.json();
     } catch (error) {

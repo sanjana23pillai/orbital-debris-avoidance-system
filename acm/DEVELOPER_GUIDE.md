@@ -1,6 +1,8 @@
 # ACM Backend Developer Guide
 ## Quick Reference for NSH 2026 Implementation
 
+> Update 2026-03-28: The current system includes deterministic demo presets, propagated nominal-slot recovery logic, benchmark mode, richer mission-control snapshots, and a backend-served judge path on `:8000`.
+
 > **TL;DR**: The ACM backend is a verified orbital mechanics system for autonomous satellite debris avoidance. Use this guide to understand the architecture and find the right module for your task.
 
 ---

@@ -13,10 +13,38 @@ def eci_to_rtn_matrix(r_eci: np.ndarray, v_eci: np.ndarray) -> np.ndarray:
     Compute the 3x3 rotation matrix from ECI to RTN frame.
     R = unit(r), N = unit(r x v), T = N x R
     """
-    r_hat = r_eci / np.linalg.norm(r_eci)
+    r_eci = np.asarray(r_eci, dtype=float)
+    v_eci = np.asarray(v_eci, dtype=float)
+    eps = 1e-9
+
+    r_norm = np.linalg.norm(r_eci)
+    if not np.isfinite(r_norm) or r_norm < eps:
+        r_hat = np.array([1.0, 0.0, 0.0])
+    else:
+        r_hat = r_eci / r_norm
+
     h = np.cross(r_eci, v_eci)
-    n_hat = h / np.linalg.norm(h)
+    h_norm = np.linalg.norm(h)
+    if not np.isfinite(h_norm) or h_norm < eps:
+        reference = np.array([0.0, 0.0, 1.0])
+        if abs(np.dot(r_hat, reference)) > 0.95:
+            reference = np.array([0.0, 1.0, 0.0])
+        h = np.cross(r_hat, reference)
+        h_norm = np.linalg.norm(h)
+    n_hat = h / max(h_norm, eps)
+
     t_hat = np.cross(n_hat, r_hat)
+    t_norm = np.linalg.norm(t_hat)
+    if not np.isfinite(t_norm) or t_norm < eps:
+        reference = np.array([0.0, 1.0, 0.0])
+        if abs(np.dot(r_hat, reference)) > 0.95:
+            reference = np.array([0.0, 0.0, 1.0])
+        t_hat = np.cross(reference, r_hat)
+        t_norm = np.linalg.norm(t_hat)
+    t_hat = t_hat / max(t_norm, eps)
+
+    n_hat = np.cross(r_hat, t_hat)
+    n_hat = n_hat / max(np.linalg.norm(n_hat), eps)
     return np.array([r_hat, t_hat, n_hat])  # rows = R, T, N axes
 
 

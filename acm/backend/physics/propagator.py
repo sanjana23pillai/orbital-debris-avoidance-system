@@ -15,7 +15,7 @@ except ImportError:
         return wrapper
 
 
-@njit(cache=True)
+@njit(cache=False)
 def _acceleration(states: np.ndarray) -> np.ndarray:
     """
     Compute gravitational + J2 acceleration for N objects.
@@ -66,7 +66,7 @@ def _acceleration(states: np.ndarray) -> np.ndarray:
     return derivs
 
 
-@njit(cache=True)
+@njit(cache=False)
 def rk4_step(states: np.ndarray, dt: float) -> np.ndarray:
     """Single RK4 step for all objects. states: (N, 6)."""
     k1 = _acceleration(states)

@@ -1,6 +1,8 @@
 # ACM Backend Implementation Verification Report
 ## NSH 2026 Orbital Debris Avoidance System
 
+> Update 2026-03-28: The implementation has been extended with deterministic preset scenarios, benchmark helpers, propagated nominal-slot recovery targeting, and richer additive mission-control APIs. Use `README.md` and `TECHNICAL_REPORT.md` as the authoritative current submission overview.
+
 **Verification Date**: 2026-03-27
 **Status**: COMPREHENSIVE ANALYSIS COMPLETE
 **Overall Assessment**: ✓ IMPLEMENTATION VERIFIED WITH NOTES

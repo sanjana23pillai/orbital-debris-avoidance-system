@@ -3,10 +3,11 @@ Visualization snapshot endpoint.
 Returns the required NSH payload plus richer mission-control analytics for the UI.
 """
 from datetime import datetime, timezone
+import time
 import numpy as np
 from fastapi import APIRouter
 
-from backend.api.mission_data import active_cdms, iso_timestamp, mission_metrics, sample_ground_track, satellite_summary
+from backend.api.mission_data import active_cdms, iso_timestamp, mission_metrics, mission_story, sample_ground_track, satellite_summary, validation_summary
 from backend.comms.ground_stations import any_station_visible, load_ground_stations
 from backend.config import INIT_FUEL
 from backend.optimizer.fleet import compute_fleet_score
@@ -90,12 +91,26 @@ async def get_snapshot() -> dict:
     queued_maneuvers = []
     for satellite in store.satellites.values():
         for burn in satellite.maneuver_queue:
+            dv = burn.get("deltaV_vector", {})
+            verification = burn.get("verification", {})
+            dv_mag = float(np.linalg.norm([
+                dv.get("x", 0.0),
+                dv.get("y", 0.0),
+                dv.get("z", 0.0),
+            ]))
             queued_maneuvers.append({
                 "satellite_id": satellite.id,
                 "burn_id": burn.get("burn_id", ""),
                 "burnTime": _iso_timestamp(float(burn.get("burnTime", 0.0))),
                 "autonomous": bool(burn.get("autonomous", False)),
                 "reason": burn.get("reason", ""),
+                "action_status": burn.get("action_status", ""),
+                "status_after_burn": burn.get("status_after_burn"),
+                "dv_km_s": round(dv_mag, 6),
+                "target_debris_id": burn.get("target_debris_id") or burn.get("linked_debris_id"),
+                "burn_frame": burn.get("burn_frame", "ECI"),
+                "outcome_verified": bool(burn.get("outcome_verified", False) or verification.get("outcome_verified", False)),
+                "verification": verification,
             })
     queued_maneuvers.sort(key=lambda item: item["burnTime"])
 
@@ -131,9 +146,16 @@ async def get_snapshot() -> dict:
         "avg_visible_ground_stations": round(float(np.mean(visible_station_counts)) if visible_station_counts else 0.0, 2),
     }
     metrics = mission_metrics(store, ground_stations)
+    story = mission_story(store, ground_stations)
 
     return {
         "timestamp": _iso_timestamp(store.sim_time),
+        "server_timestamp": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+        "sim_timestamp": _iso_timestamp(store.sim_time),
+        "motion_epoch": round(float(time.time()), 3),
+        "scenario": store.demo_context,
+        "mission_phase": story["phase"],
+        "mission_story": story,
         "satellites": satellites,
         "debris_cloud": debris_cloud,
         "debris": debris_geo,
@@ -149,6 +171,8 @@ async def get_snapshot() -> dict:
         "event_log": store.event_log[-20:],
         "control_state": store.control_state,
         "metrics": metrics,
+        "benchmark_summary": store.benchmark_cache,
+        "validation_summary": validation_summary(),
         "ground_tracks": ground_tracks,
         "debris_tracks": debris_tracks,
         "orbital_shells": [

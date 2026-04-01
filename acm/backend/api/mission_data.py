@@ -6,10 +6,10 @@ import math
 import numpy as np
 
 from backend.comms.ground_stations import visible_stations
-from backend.config import DRY_MASS, G0_MS, INIT_FUEL, ISP, SK_RADIUS
-from backend.maneuvers.fuel import can_afford_burn
+from backend.config import DRY_MASS, D_CRIT, G0_MS, INIT_FUEL, ISP, SIGNAL_DELAY, COOLDOWN, SK_RADIUS
+from backend.mission_orchestrator import has_pending_burn, propagated_nominal_state
 from backend.optimizer.fleet import compute_fleet_score
-from backend.physics.frames import compute_gmst, eci_to_geodetic
+from backend.physics.frames import compute_gmst, eci_to_geodetic, eci_to_rtn_matrix
 from backend.physics.kepler import state_to_keplerian
 from backend.physics.propagator import rk4_step
 
@@ -42,16 +42,71 @@ def _reserve_delta_v_km_s(reserve_fuel_kg: float) -> float:
 
 
 def _approach_direction(cdm) -> str:
-    rel = getattr(cdm, "relative_position", None)
-    if rel is None or np.linalg.norm(rel) < 1e-9:
-        return "UNKNOWN"
-    x, y, z = rel
-    axis = np.argmax(np.abs([x, y, z]))
-    if axis == 1:
-        return "PROGRADE" if y >= 0 else "RETROGRADE"
-    if axis == 0:
-        return "RADIAL" if x >= 0 else "ANTI-RAD"
-    return "NORMAL+" if z >= 0 else "NORMAL-"
+    return getattr(cdm, "approach_direction_rtn", "UNKNOWN")
+
+
+def _contact_window_state(satellite_state: np.ndarray, stations: list[dict], sim_time: float) -> dict:
+    windows = visibility_windows(satellite_state, stations, sim_time, horizon_s=3600.0, step_s=60.0)
+    visible_now = visible_stations(satellite_state[:3], stations, compute_gmst(sim_time))
+    if visible_now:
+        current = next((window for window in windows if window["start"] <= sim_time <= window["end"]), None)
+        end_time = current["end"] if current else sim_time
+        return {
+            "state": "CONTACT",
+            "eta_to_blackout_min": round(max(0.0, end_time - sim_time) / 60.0, 2),
+            "eta_to_contact_min": 0.0,
+        }
+    next_window = windows[0] if windows else None
+    return {
+        "state": "BLACKOUT",
+        "eta_to_blackout_min": 0.0,
+        "eta_to_contact_min": round(max(0.0, next_window["start"] - sim_time) / 60.0, 2) if next_window else None,
+    }
+
+
+def _queued_maneuvers(satellite) -> list[dict]:
+    burns = []
+    for burn in sorted(satellite.maneuver_queue, key=lambda item: item.get("burnTime", 0.0)):
+        dv = burn.get("deltaV_vector", {})
+        verification = burn.get("verification", {})
+        dv_mag = math.sqrt(
+            float(dv.get("x", 0.0)) ** 2
+            + float(dv.get("y", 0.0)) ** 2
+            + float(dv.get("z", 0.0)) ** 2
+        )
+        burns.append({
+            "burn_id": burn.get("burn_id", ""),
+            "burn_time": iso_timestamp(float(burn.get("burnTime", 0.0))),
+            "dv_km_s": round(dv_mag, 6),
+            "reason": burn.get("reason", ""),
+            "autonomous": bool(burn.get("autonomous", False)),
+            "status_after_burn": burn.get("status_after_burn"),
+            "action_status": burn.get("action_status", ""),
+            "target_debris_id": burn.get("target_debris_id") or burn.get("linked_debris_id"),
+            "burn_frame": burn.get("burn_frame", "ECI"),
+            "outcome_verified": bool(burn.get("outcome_verified", False) or verification.get("outcome_verified", False)),
+            "fuel_cost_kg": round(float(burn.get("fuel_cost_kg", 0.0)), 6),
+            "verification": verification,
+        })
+    return burns
+
+
+def _maneuver_stage(satellite) -> str:
+    if satellite.status == "EOL":
+        return "eol"
+    if satellite.status == "GRAVEYARD":
+        return "graveyard"
+    if has_pending_burn(satellite, "GRAVEYARD_BURN"):
+        return "graveyard_queued"
+    if has_pending_burn(satellite, "EVASION_BURN"):
+        return "evasion_queued"
+    if satellite.status == "EVADING":
+        return "evading"
+    if has_pending_burn(satellite, "RECOVERY_BURN"):
+        return "recovery_queued"
+    if satellite.status == "RECOVERING":
+        return "recovering"
+    return "nominal"
 
 
 def sample_ground_track(state: np.ndarray, sim_time: float, duration_s: float, step_s: float, direction: int) -> list[dict]:
@@ -115,16 +170,31 @@ def satellite_summary(store, satellite, stations: list[dict]) -> dict:
     lat, lon, alt = eci_to_geodetic(satellite.state[:3], gmst)
     kep = state_to_keplerian(satellite.state)
     visible = visible_stations(satellite.state[:3], stations, gmst)
-    drift_km = float(np.linalg.norm(satellite.state[:3] - satellite.nominal_slot[:3]))
+    nominal_state = propagated_nominal_state(store, satellite)
+    drift_km = float(np.linalg.norm(satellite.state[:3] - nominal_state[:3]))
     mission_elapsed_s = max(satellite.mission_elapsed_s, 1.0)
     uptime_pct = (satellite.in_slot_elapsed_s / mission_elapsed_s) * 100.0
     next_burn = min((burn.get("burnTime", 0.0) for burn in satellite.maneuver_queue), default=0.0)
     current_speed = float(np.linalg.norm(satellite.state[3:]))
     reserve_fuel = INIT_FUEL * 0.05
+    queued_maneuvers = _queued_maneuvers(satellite)
+    current_contact_station = visible[0]["name"].replace("_", " ") if visible else "BLACKOUT"
+    slot_error_eci = satellite.state[:3] - nominal_state[:3]
+    slot_error_rtn = eci_to_rtn_matrix(satellite.state[:3], satellite.state[3:]) @ slot_error_eci
+    contact_window = _contact_window_state(satellite.state, stations, store.sim_time)
+    recovery_eta = min(
+        (
+            (burn.get("burnTime", store.sim_time) - store.sim_time) / 60.0
+            for burn in satellite.maneuver_queue
+            if burn.get("burn_id") == "RECOVERY_BURN"
+        ),
+        default=0.0,
+    )
 
     return {
         "id": satellite.id,
         "status": satellite.status,
+        "maneuver_stage": _maneuver_stage(satellite),
         "lat": round(float(lat), 4),
         "lon": round(float(lon), 4),
         "alt_km": round(float(alt), 2),
@@ -147,8 +217,21 @@ def satellite_summary(store, satellite, stations: list[dict]) -> dict:
         "reserve_dv_km_s": round(_reserve_delta_v_km_s(reserve_fuel), 4),
         "active_threat_count": sum(1 for cdm in store.cdm_warnings if cdm.satellite_id == satellite.id),
         "visible_ground_stations": len(visible),
-        "current_contact_station": visible[0]["name"].replace("_", " ") if visible else "BLACKOUT",
+        "contact_state": "CONTACT" if visible else "BLACKOUT",
+        "current_contact_station": current_contact_station,
+        "current_uplink_station": current_contact_station if visible else "",
         "station_keeping_state": "INSIDE BOX" if drift_km <= SK_RADIUS else "OUTSIDE BOX",
+        "queued_maneuvers": queued_maneuvers,
+        "maneuver_rationale": queued_maneuvers[0]["reason"] if queued_maneuvers else "",
+        "slot_error_vector_rtn": {
+            "radial_km": round(float(slot_error_rtn[0]), 4),
+            "transverse_km": round(float(slot_error_rtn[1]), 4),
+            "normal_km": round(float(slot_error_rtn[2]), 4),
+        },
+        "recovery_eta_min": round(float(recovery_eta), 2),
+        "contact_window_state": contact_window["state"],
+        "blackout_eta_min": contact_window["eta_to_blackout_min"],
+        "contact_eta_min": contact_window["eta_to_contact_min"],
     }
 
 
@@ -172,19 +255,24 @@ def active_cdms(store, stations: list[dict]) -> list[dict]:
         visible = visible_stations(satellite.state[:3], stations, gmst)
         if queued_evasion:
             action = f"EVASION SCHEDULED @ {iso_timestamp(float(queued_evasion.get('burnTime', 0.0)))[11:19]}"
-            after_miss = max(cdm.miss_distance_km, 1.0)
+            after_miss = float(queued_evasion.get("predicted_miss_after_km", max(cdm.miss_distance_km, 1.0)))
+            verification_status = "verified_candidate" if queued_evasion.get("outcome_verified") else "scheduled_unverified"
         elif executed:
             action = "EVASION EXECUTED"
             after_miss = max(cdm.miss_distance_km, 1.0)
-        elif not can_afford_burn(0.001, satellite.fuel_kg):
+            verification_status = "executed"
+        elif satellite.fuel_kg <= INIT_FUEL * 0.05:
             action = "INSUFFICIENT FUEL"
             after_miss = cdm.miss_distance_km
+            verification_status = "unaffordable"
         elif not visible:
             action = "BLIND - NO LOS"
             after_miss = cdm.miss_distance_km
+            verification_status = "awaiting_contact"
         else:
             action = "MONITORING"
             after_miss = cdm.miss_distance_km
+            verification_status = "monitoring"
 
         active.append({
             "satellite_id": cdm.satellite_id,
@@ -195,7 +283,24 @@ def active_cdms(store, stations: list[dict]) -> list[dict]:
             "relative_velocity_km_s": round(float(cdm.relative_velocity_km_s), 4),
             "risk_level": cdm.risk_level,
             "approach_direction": _approach_direction(cdm),
+            "relative_position_rtn": {
+                "radial_km": round(float(cdm.relative_position_rtn[0]), 4),
+                "transverse_km": round(float(cdm.relative_position_rtn[1]), 4),
+                "normal_km": round(float(cdm.relative_position_rtn[2]), 4),
+            },
+            "relative_velocity_rtn": {
+                "radial_km_s": round(float(cdm.relative_velocity_rtn[0]), 5),
+                "transverse_km_s": round(float(cdm.relative_velocity_rtn[1]), 5),
+                "normal_km_s": round(float(cdm.relative_velocity_rtn[2]), 5),
+            },
             "action_status": action,
+            "maneuver_stage": _maneuver_stage(satellite),
+            "current_contact_state": "CONTACT" if visible else "BLACKOUT",
+            "current_uplink_station": visible[0]["name"].replace("_", " ") if visible else "",
+            "maneuver_rationale": queued_evasion.get("reason", "") if queued_evasion else "",
+            "queued_burn_time": iso_timestamp(float(queued_evasion.get("burnTime", 0.0))) if queued_evasion else "",
+            "verification_status": verification_status,
+            "reason": queued_evasion.get("reason", "") if queued_evasion else action.lower().replace(" - ", " "),
             "before_after_miss_km": {
                 "before": round(float(cdm.miss_distance_km), 4),
                 "after": round(float(after_miss), 4),
@@ -213,7 +318,8 @@ def satellite_detail(store, satellite_id: str, stations: list[dict]) -> dict | N
 
     summary = satellite_summary(store, satellite, stations)
     gmst = compute_gmst(store.sim_time)
-    nominal_lat, nominal_lon, nominal_alt = eci_to_geodetic(satellite.nominal_slot[:3], gmst)
+    nominal_state = propagated_nominal_state(store, satellite)
+    nominal_lat, nominal_lon, nominal_alt = eci_to_geodetic(nominal_state[:3], gmst)
     maneuver_history = [
         log for log in store.maneuver_log if log["satellite_id"] == satellite.id
     ][-10:]
@@ -226,7 +332,7 @@ def satellite_detail(store, satellite_id: str, stations: list[dict]) -> dict | N
             "lat": round(float(nominal_lat), 3),
             "lon": round(float(nominal_lon), 3),
             "alt_km": round(float(nominal_alt), 2),
-            "eci": [round(float(value), 3) for value in satellite.nominal_slot.tolist()],
+            "eci": [round(float(value), 3) for value in nominal_state.tolist()],
         },
         "state_vector": {
             "x": round(float(satellite.state[0]), 3),
@@ -255,6 +361,15 @@ def satellite_detail(store, satellite_id: str, stations: list[dict]) -> dict | N
             "blackout_elapsed_min": round(satellite.blackout_elapsed_s / 60.0, 2),
             "last_blackout_duration_min": round(satellite.last_blackout_duration_s / 60.0, 2),
         },
+        "contact_state": {
+            "state": summary["contact_state"],
+            "station": summary["current_contact_station"],
+            "uplink_station": summary["current_uplink_station"],
+            "contact_window_state": summary["contact_window_state"],
+            "blackout_eta_min": summary["blackout_eta_min"],
+            "contact_eta_min": summary["contact_eta_min"],
+        },
+        "queued_maneuvers": summary["queued_maneuvers"],
         "maneuver_history": maneuver_history,
         "active_threats": threats,
         "visibility_windows": windows,
@@ -263,6 +378,79 @@ def satellite_detail(store, satellite_id: str, stations: list[dict]) -> dict | N
             "predicted": sample_ground_track(satellite.state, store.sim_time, 10800.0, 300.0, 1),
         },
     }
+
+
+def mission_phase(store) -> str:
+    if any(log.get("burn_id") == "GRAVEYARD_BURN" for log in store.maneuver_log):
+        return "graveyard_executed"
+    if any(log.get("burn_id") == "RECOVERY_BURN" for log in store.maneuver_log):
+        return "recovery_executed"
+    if any(log.get("burn_id") == "EVASION_BURN" for log in store.maneuver_log):
+        return "evasion_executed"
+    if any(burn.get("burn_id") == "RECOVERY_BURN" for sat in store.satellites.values() for burn in sat.maneuver_queue):
+        return "recovery_queued"
+    if any(burn.get("burn_id") == "EVASION_BURN" for sat in store.satellites.values() for burn in sat.maneuver_queue):
+        return "evasion_queued"
+    if store.cdm_warnings:
+        return "threat_detected"
+    return "nominal_monitoring"
+
+
+def mission_story(store, stations: list[dict]) -> dict:
+    active = active_cdms(store, stations)
+    primary = active[0] if active else None
+    last_log = store.maneuver_log[-1] if store.maneuver_log else {}
+    selected_sat = store.satellites.get(primary["satellite_id"]) if primary else None
+    drift = float(np.linalg.norm(selected_sat.state[:3] - propagated_nominal_state(store, selected_sat)[:3])) if selected_sat else 0.0
+
+    steps = [
+        {"id": "threat_detected", "label": "Threat Detected", "done": bool(primary), "description": "The ACM has identified a close debris approach inside the warning corridor."},
+        {"id": "evasion_queued", "label": "Evasion Queued", "done": any(burn.get("burn_id") == "EVASION_BURN" for sat in store.satellites.values() for burn in sat.maneuver_queue), "description": "An autonomous avoidance burn has been scheduled with timing and delta-v constraints checked."},
+        {"id": "burn_executed", "label": "Burn Executed", "done": any(log.get("burn_id") == "EVASION_BURN" for log in store.maneuver_log), "description": "The satellite has executed an evasion burn and changed its future miss geometry."},
+        {"id": "miss_distance_improved", "label": "Miss Improved", "done": bool(primary and primary["before_after_miss_km"]["after"] > primary["before_after_miss_km"]["before"]), "description": "The projected closest-approach distance is larger after the maneuver than before it."},
+        {"id": "recovery_queued", "label": "Recovery Queued", "done": any(burn.get("burn_id") == "RECOVERY_BURN" for sat in store.satellites.values() for burn in sat.maneuver_queue) or any(log.get("burn_id") == "RECOVERY_BURN" for log in store.maneuver_log), "description": "A follow-up station-keeping burn is prepared so the payload can return to its assigned slot."},
+        {"id": "back_in_slot", "label": "Back In Slot", "done": bool(selected_sat and drift <= SK_RADIUS and selected_sat.status == "NOMINAL"), "description": "The payload is once again inside the 10 km station-keeping box and contributing to uptime."},
+    ]
+
+    outcome = {
+        "collision_risk_before_km": round(float(primary["before_after_miss_km"]["before"]), 4) if primary else 0.0,
+        "collision_risk_after_km": round(float(primary["before_after_miss_km"]["after"]), 4) if primary else 0.0,
+        "delta_v_spent_km_s": round(float(sum(log.get("dv_km_s", 0.0) for log in store.maneuver_log)), 5),
+        "slot_drift_km": round(drift, 3),
+        "time_to_recovery_min": round(
+            min(
+                (
+                    (burn.get("burnTime", store.sim_time) - store.sim_time) / 60.0
+                    for sat in store.satellites.values()
+                    for burn in sat.maneuver_queue
+                    if burn.get("burn_id") == "RECOVERY_BURN"
+                ),
+                default=0.0,
+            ),
+            2,
+        ),
+        "narrative": primary["maneuver_rationale"] if primary and primary["maneuver_rationale"] else last_log.get("reason", ""),
+        "primary_satellite_id": primary["satellite_id"] if primary else last_log.get("satellite_id", ""),
+        "primary_debris_id": primary["debris_id"] if primary else "",
+    }
+
+    return {
+        "phase": mission_phase(store),
+        "steps": steps,
+        "outcome": outcome,
+    }
+
+
+def validation_summary() -> list[dict]:
+    return [
+        {"label": "Propagation Model", "value": "RK4 + J2", "explanation": "Satellite and debris motion are propagated with J2-perturbed orbital dynamics."},
+        {"label": "Conjunction Threshold", "value": f"{D_CRIT:.3f} km", "explanation": "Critical collision risk is defined at 100 meters miss distance."},
+        {"label": "LOS Requirement", "value": "Enabled", "explanation": "Ground-station visibility is tracked so blackout periods are explicit in the ACM."},
+        {"label": "Signal Latency", "value": f"{SIGNAL_DELAY:.0f} s", "explanation": "The scheduler respects communication delay before a maneuver can occur."},
+        {"label": "Cooldown", "value": f"{COOLDOWN:.0f} s", "explanation": "Thruster cooldown is enforced between consecutive burns."},
+        {"label": "Fuel Model", "value": "Tsiolkovsky", "explanation": "Fuel depletion is computed from delta-v magnitude and current wet mass."},
+        {"label": "Station-Keeping Box", "value": f"{SK_RADIUS:.0f} km", "explanation": "Satellites must return inside the 10 km slot radius to restore uptime."},
+    ]
 
 
 def mission_metrics(store, stations: list[dict]) -> dict:
@@ -289,11 +477,12 @@ def mission_metrics(store, stations: list[dict]) -> dict:
             "fleet_total_dv_km_s": round(total_dv, 5),
             "efficiency_ratio": round(efficiency, 3),
             "elapsed_simulation_hours": round(
-                (store.sim_time - min((log.get("time", store.sim_time) for log in store.maneuver_log), default=store.sim_time)) / 3600.0,
+                max(0.0, store.sim_time - (store.sim_start_time or store.sim_time)) / 3600.0,
                 2,
             ),
         },
         "mission_score": score,
+        "benchmark_summary": store.benchmark_cache,
         "ground_station_visibility": [
             {
                 "id": station["id"],

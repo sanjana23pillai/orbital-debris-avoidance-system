@@ -168,6 +168,8 @@ def seed_data(store: StateStore) -> None:
     Full seed: generate all objects and set initial simulation time.
     Called during FastAPI startup.
     """
+    store.reset(last_action="seed")
+    store.sim_start_time = SEED_EPOCH_UNIX
     store.sim_time = SEED_EPOCH_UNIX
 
     seed_satellites(store)

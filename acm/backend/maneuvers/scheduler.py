@@ -34,6 +34,11 @@ def normalize_burn(satellite_id: str, burn: dict) -> dict:
         "status_after_burn": burn.get("status_after_burn"),
         "autonomous": bool(burn.get("autonomous", False)),
         "reason": burn.get("reason", ""),
+        "action_status": burn.get("action_status", ""),
+        "target_debris_id": burn.get("target_debris_id") or burn.get("linked_debris_id"),
+        "burn_frame": burn.get("burn_frame", "ECI"),
+        "verification": burn.get("verification", {}),
+        "outcome_verified": bool(burn.get("outcome_verified", False)),
     }
 
 
@@ -101,9 +106,12 @@ def validate_burn_sequence(
             projected_state = propagate_steps(projected_state, dt, dt=min(10.0, max(1.0, dt)))
             projected_time = burn_time
 
-        if require_los and los_checker and not los_checker(projected_state[0], burn_time):
-            los_ok = False
-            reasons.append(f"{burn['burn_id']}: no ground-station LOS at burn time")
+        if require_los and los_checker:
+            los_result = los_checker(projected_state[0], burn_time)
+            visible = bool(los_result) if not isinstance(los_result, tuple) else bool(los_result[0])
+            if not visible:
+                los_ok = False
+                reasons.append(f"{burn['burn_id']}: no ground-station LOS at burn time")
 
         if not can_afford_burn(
             dv_mag,
@@ -166,6 +174,26 @@ def schedule_burn_sequence(
     )
     if not is_valid:
         return False, validation
+
+    existing_pairs = {
+        (queued.get("burn_id", ""), float(queued.get("burnTime", 0.0)))
+        for queued in satellite.maneuver_queue
+    }
+    duplicate_reasons = []
+    for burn in normalized:
+        burn_pair = (burn["burn_id"], float(burn["burnTime"]))
+        if burn_pair in existing_pairs:
+            duplicate_reasons.append(f"{burn['burn_id']}: duplicate burn already queued")
+        elif any(queued.get("burn_id") == burn["burn_id"] for queued in satellite.maneuver_queue):
+            duplicate_reasons.append(f"{burn['burn_id']}: burn id already queued")
+
+    if duplicate_reasons:
+        return False, {
+            "ground_station_los": validation["ground_station_los"],
+            "sufficient_fuel": validation["sufficient_fuel"],
+            "projected_mass_remaining_kg": validation["projected_mass_remaining_kg"],
+            "reasons": duplicate_reasons,
+        }
 
     satellite.maneuver_queue.extend(normalized)
     satellite.maneuver_queue.sort(key=lambda burn: burn["burnTime"])

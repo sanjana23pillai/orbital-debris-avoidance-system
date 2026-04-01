@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useSnapshotPolling } from '../hooks/useSnapshotPolling';
 import { apiFetchJson } from '../lib/api';
+import GlobeMap from './GlobeMap';
 
 const STATUS_COLORS = {
   NOMINAL: '#06B6D4',
@@ -35,6 +36,12 @@ const OCEANS = [
 const SPEED_OPTIONS = [1, 10, 100];
 const STEP_OPTIONS = [60, 300, 900];
 const TRACK_WINDOWS = [45, 90, 180];
+const DEMO_PRESETS = [
+  ['critical_conjunction', 'Critical Conjunction'],
+  ['blackout_no_los', 'Blackout / No LOS'],
+  ['recovery_to_slot', 'Recovery to Slot'],
+  ['low_fuel_graveyard', 'Low Fuel / Graveyard'],
+];
 
 function pad(value, digits = 2) {
   return String(value).padStart(digits, '0');
@@ -163,6 +170,34 @@ function useLiveClock(timestamp, isPlaying, speed) {
   }, [anchor, isPlaying, speed, now]);
 }
 
+function useEstimatedFps() {
+  const [fps, setFps] = useState(60);
+
+  useEffect(() => {
+    let frame = 0;
+    let raf = 0;
+    let last = performance.now();
+    let start = last;
+
+    const tick = (now) => {
+      frame += 1;
+      const elapsed = now - start;
+      if (elapsed >= 1000) {
+        setFps(Math.round((frame * 1000) / elapsed));
+        frame = 0;
+        start = now;
+      }
+      last = now;
+      raf = window.requestAnimationFrame(tick);
+    };
+
+    raf = window.requestAnimationFrame(tick);
+    return () => window.cancelAnimationFrame(raf);
+  }, []);
+
+  return fps;
+}
+
 function computeSubsolarPoint(timestamp) {
   if (!timestamp) return { lat: 0, lon: 0 };
   const date = new Date(timestamp);
@@ -218,7 +253,105 @@ function projectGlobePoint(lat, lon, centerLonDeg, centerLatDeg, radius, cx, cy)
   };
 }
 
-function TopBar({ snapshot, controlState, isPlaying, speed, stepSize, onPause, onResume, onStep, onSpeed }) {
+function connectionLabel(state) {
+  if (state === 'live') return 'LIVE';
+  if (state === 'reconnecting') return 'RECONNECTING';
+  if (state === 'backend unavailable') return 'BACKEND UNAVAILABLE';
+  return 'CONNECTING';
+}
+
+function SectionHeader({ eyebrow, title, description, aside }) {
+  return (
+    <div className="section-header">
+      <div>
+        <div className="section-header__eyebrow">{eyebrow}</div>
+        <h2>{title}</h2>
+        <p>{description}</p>
+      </div>
+      {aside ? <div className="section-header__aside">{aside}</div> : null}
+    </div>
+  );
+}
+
+function PanelHeader({ title, subtitle, meta }) {
+  return (
+    <div className="panel-header">
+      <div>
+        <div className="panel-label">{title}</div>
+        {subtitle ? <p className="panel-header__subtitle">{subtitle}</p> : null}
+      </div>
+      {meta ? <div className="panel-header__meta">{meta}</div> : null}
+    </div>
+  );
+}
+
+function OverviewBand({ snapshot, selectedSatellite, detail }) {
+  const primaryThreat = snapshot?.active_cdm_warnings?.[0];
+  const selectedThreat = (snapshot?.active_cdm_warnings || []).find((item) => item.satellite_id === selectedSatellite?.id);
+  const selectedQueue = detail?.queued_maneuvers?.[0];
+
+  return (
+    <section className="overview-band">
+      <div className="overview-card overview-card--threat">
+        <span className="overview-card__eyebrow">Threat Focus</span>
+        <strong>
+          {primaryThreat
+            ? `${primaryThreat.satellite_id} vs ${primaryThreat.debris_id}`
+            : 'No critical conjunction'}
+        </strong>
+        <p>
+          {primaryThreat
+            ? `${formatDecimal(primaryThreat.miss_distance_km, 3)} km miss at ${formatIsoTime(primaryThreat.tca)} with ${formatDecimal(primaryThreat.relative_velocity_km_s, 2)} km/s relative velocity.`
+            : 'The ACM is currently in a nominal monitoring posture with no dangerous miss distance active.'}
+        </p>
+      </div>
+      <div className="overview-card">
+        <span className="overview-card__eyebrow">Selected Satellite</span>
+        <strong>{selectedSatellite?.id || 'Awaiting selection'}</strong>
+        <p>
+          {selectedSatellite
+            ? `${selectedSatellite.status} | ${selectedSatellite.maneuver_stage.replace(/_/g, ' ')} | ${formatDecimal(selectedSatellite.alt_km, 1)} km altitude | ${formatDecimal(selectedSatellite.speed_km_s, 3)} km/s.`
+            : 'Click any satellite on the map, globe, table, or ledger to open a fully explained deep-dive.'}
+        </p>
+      </div>
+      <div className="overview-card">
+        <span className="overview-card__eyebrow">Operational Posture</span>
+        <strong>{selectedSatellite?.contact_state || snapshot?.mission_phase || 'Monitoring'}</strong>
+        <p>
+          {selectedSatellite
+            ? `${selectedSatellite.current_contact_station || 'BLACKOUT'} contact, ${formatDecimal(selectedSatellite.uptime_pct, 1)}% uptime, ${formatDecimal(selectedSatellite.drift_km, 2)} km slot drift.`
+            : 'Ground contact, blackout state, and station-keeping drift are tracked continuously for every spacecraft.'}
+        </p>
+      </div>
+      <div className="overview-card">
+        <span className="overview-card__eyebrow">Next Autonomous Action</span>
+        <strong>{selectedQueue?.burn_id || selectedThreat?.action_status || 'Nominal monitoring'}</strong>
+        <p>
+          {selectedQueue
+            ? `${formatIsoTime(selectedQueue.burn_time)} | ${formatDecimal(selectedQueue.dv_km_s, 4)} km/s | ${selectedQueue.reason || 'Autonomous mission action'}.`
+            : selectedThreat
+              ? `${selectedThreat.action_status}. ${selectedThreat.maneuver_rationale || 'The ACM is evaluating whether intervention is required.'}`
+              : 'No queued burn is pending for the currently selected spacecraft.'}
+        </p>
+      </div>
+    </section>
+  );
+}
+
+function TopBar({
+  snapshot,
+  controlState,
+  connectionState,
+  isPlaying,
+  speed,
+  stepSize,
+  resetting,
+  onPause,
+  onResume,
+  onStep,
+  onSpeed,
+  onResetDemo,
+}) {
   const clock = useLiveClock(snapshot?.timestamp, isPlaying, speed);
   const pills = [
     ['SAT', snapshot?.stats?.n_satellites || 0, 'neutral'],
@@ -245,6 +378,9 @@ function TopBar({ snapshot, controlState, isPlaying, speed, stepSize, onPause, o
           {clock ? `${pad(clock.getUTCHours())}:${pad(clock.getUTCMinutes())}:${pad(clock.getUTCSeconds())}.${pad(Math.floor(clock.getUTCMilliseconds() / 10), 2)} UTC` : '--:--:--.-- UTC'}
         </div>
         {controlState?.paused ? <div className="telemetry-strip__badge">PAUSED</div> : null}
+        <div className={`telemetry-connection telemetry-connection--${connectionState.replace(/\s+/g, '-')}`}>
+          {connectionLabel(connectionState)}
+        </div>
       </div>
 
       <div className="telemetry-strip__pills">
@@ -267,6 +403,9 @@ function TopBar({ snapshot, controlState, isPlaying, speed, stepSize, onPause, o
         <button type="button" onClick={isPlaying ? onPause : onResume}>{isPlaying ? 'Pause' : 'Play'}</button>
         <button type="button" onClick={onStep}>Step +{stepSize >= 60 ? `${stepSize / 60}m` : `${stepSize}s`}</button>
         <button type="button" onClick={onSpeed}>{speed}x</button>
+        <button type="button" className="telemetry-strip__reset" onClick={onResetDemo} disabled={resetting}>
+          {resetting ? 'Resetting...' : 'Reset Demo'}
+        </button>
       </div>
     </header>
   );
@@ -282,9 +421,14 @@ function MissionControlDeck({
   stepSize,
   pathMode,
   trackWindowMinutes,
+  activePreset,
+  presetLoading,
+  benchmarkLoading,
   onSetStepSize,
   onSetPathMode,
   onSetTrackWindow,
+  onLoadPreset,
+  onRunBenchmark,
 }) {
   return (
     <section className="mission-deck">
@@ -318,13 +462,121 @@ function MissionControlDeck({
           ))}
         </div>
       </div>
+      <div className="mission-deck__group mission-deck__group--wide">
+        <span className="mission-deck__label">Demo Presets</span>
+        <div className="mission-segment">
+          {DEMO_PRESETS.map(([id, label]) => (
+            <button key={id} type="button" className={activePreset === id ? 'is-active' : ''} onClick={() => onLoadPreset(id)} disabled={presetLoading}>
+              {label}
+            </button>
+          ))}
+        </div>
+      </div>
+      <div className="mission-deck__group">
+        <span className="mission-deck__label">Benchmarks</span>
+        <div className="mission-segment">
+          <button type="button" onClick={onRunBenchmark} disabled={benchmarkLoading}>
+            {benchmarkLoading ? 'Running...' : 'Run Benchmarks'}
+          </button>
+        </div>
+      </div>
     </section>
+  );
+}
+
+function MissionStoryRibbon({ scenario, story }) {
+  const steps = story?.steps || [];
+  return (
+    <section className="story-ribbon panel-surface">
+      <div className="story-ribbon__intro">
+        <div className="panel-label">Mission Story</div>
+        <h2>{scenario?.title || 'Critical Conjunction'}</h2>
+        <p>{scenario?.description || 'The ACM is actively detecting threats, planning maneuvers, and preserving constellation uptime.'}</p>
+      </div>
+      <div className="story-ribbon__steps">
+        {steps.map((step) => (
+          <div key={step.id} className={`story-step ${step.done ? 'story-step--done' : ''}`}>
+            <div className="story-step__dot" />
+            <strong>{step.label}</strong>
+            <span>{step.description}</span>
+          </div>
+        ))}
+      </div>
+    </section>
+  );
+}
+
+function OutcomeBand({ story }) {
+  const outcome = story?.outcome || {};
+  return (
+    <section className="outcome-band">
+      <div className="outcome-pill">
+        <span>Risk Before</span>
+        <strong>{formatDecimal(outcome.collision_risk_before_km, 3)} km</strong>
+      </div>
+      <div className="outcome-pill">
+        <span>Risk After</span>
+        <strong>{formatDecimal(outcome.collision_risk_after_km, 3)} km</strong>
+      </div>
+      <div className="outcome-pill">
+        <span>Delta-v Spent</span>
+        <strong>{formatDecimal(outcome.delta_v_spent_km_s, 4)} km/s</strong>
+      </div>
+      <div className="outcome-pill">
+        <span>Slot Drift</span>
+        <strong>{formatDecimal(outcome.slot_drift_km, 3)} km</strong>
+      </div>
+      <div className="outcome-pill">
+        <span>Time To Recovery</span>
+        <strong>{formatDecimal(outcome.time_to_recovery_min, 1)} min</strong>
+      </div>
+    </section>
+  );
+}
+
+function TechnicalProofPanel({ benchmarkSummary, validationSummary, fps }) {
+  const benchmarkRows = benchmarkSummary?.results || [];
+  return (
+    <div className="proof-grid">
+      <div className="proof-card">
+        <h3>Validation</h3>
+        <div className="proof-list">
+          {validationSummary.map((item) => (
+            <div key={item.label} className="proof-list__row">
+              <strong>{item.label}: {item.value}</strong>
+              <span>{item.explanation}</span>
+            </div>
+          ))}
+        </div>
+      </div>
+      <div className="proof-card">
+        <h3>Benchmark Snapshot</h3>
+        <div className="proof-stats">
+          <span>Estimated UI FPS</span>
+          <strong>{fps} fps</strong>
+        </div>
+        <div className="proof-bench">
+          {benchmarkRows.length === 0 ? (
+            <div className="proof-list__row">
+              <strong>No benchmark captured yet</strong>
+              <span>Run the benchmark control to populate deterministic scan and simulation timings.</span>
+            </div>
+          ) : benchmarkRows.map((row) => (
+            <div key={row.scenario} className="proof-list__row">
+              <strong>{row.scenario}</strong>
+              <span>{row.conjunction_scan_ms} ms scan | {row.simulation_step_ms} ms step | {row.warnings_detected} warnings</span>
+            </div>
+          ))}
+        </div>
+      </div>
+    </div>
   );
 }
 
 function GroundTrackMap({ snapshot, selectedId, onSelect, pathMode, trackWindowMinutes, displayTimestamp }) {
   const canvasRef = useRef(null);
   const offscreenRef = useRef(null);
+  const previousDebrisRef = useRef(new Map());
   const [hover, setHover] = useState(null);
 
   const debrisLookup = useMemo(() => new Map((snapshot?.debris_cloud || []).map((item) => [item[0], item])), [snapshot]);
@@ -350,6 +602,7 @@ function GroundTrackMap({ snapshot, selectedId, onSelect, pathMode, trackWindowM
     }
     return positions;
   }, [snapshot, displayTimestamp]);
+  const previousDebrisPositions = previousDebrisRef.current;
   const trackSatelliteIds = useMemo(() => {
     if (pathMode === 'FOCUS' && selectedId) return new Set([selectedId]);
     return new Set((snapshot?.satellites || []).map((sat) => sat.id));
@@ -370,10 +623,25 @@ function GroundTrackMap({ snapshot, selectedId, onSelect, pathMode, trackWindowM
     for (const item of snapshot?.debris_cloud || []) {
       const [debrisId, lat, lon] = item;
       const emphasized = trackedDebrisIds.has(debrisId);
+      const previous = previousDebrisPositions.get(debrisId);
+      if (previous && emphasized) {
+        context.beginPath();
+        context.moveTo(xOf(previous.lon), yOf(previous.lat));
+        context.lineTo(xOf(lon), yOf(lat));
+        context.strokeStyle = 'rgba(245,158,11,0.22)';
+        context.lineWidth = 0.9;
+        context.stroke();
+      }
       context.fillStyle = emphasized ? 'rgba(245,158,11,0.48)' : 'rgba(148,163,184,0.28)';
       context.fillRect(xOf(lon), yOf(lat), emphasized ? 2 : 1.5, emphasized ? 2 : 1.5);
     }
   }, [snapshot?.debris_cloud, snapshot?.debris_tracks]);
+
+  useEffect(() => {
+    previousDebrisRef.current = new Map(
+      (snapshot?.debris_cloud || []).map((item) => [item[0], { lat: item[1], lon: item[2] }]),
+    );
+  }, [snapshot?.timestamp]);
 
   useEffect(() => {
     let frame = 0;
@@ -682,7 +950,7 @@ function GroundTrackMap({ snapshot, selectedId, onSelect, pathMode, trackWindowM
   );
 }
 
-function GlobeView({ snapshot, selectedId, onSelect, pathMode, trackWindowMinutes, displayTimestamp }) {
+function GlobeView({ snapshot, previousSnapshot, selectedId, onSelect, pathMode, trackWindowMinutes, displayTimestamp }) {
   const canvasRef = useRef(null);
   const selectedSatellite = useMemo(
     () => (snapshot?.satellites || []).find((sat) => sat.id === selectedId) || null,
@@ -709,6 +977,10 @@ function GlobeView({ snapshot, selectedId, onSelect, pathMode, trackWindowMinute
     }
     return positions;
   }, [snapshot, displayTimestamp]);
+  const previousDebrisPositions = useMemo(
+    () => new Map((previousSnapshot?.debris_cloud || []).map((item) => [item[0], { lat: item[1], lon: item[2] }])),
+    [previousSnapshot],
+  );
 
   useEffect(() => {
     let frame = 0;
@@ -825,13 +1097,25 @@ function GlobeView({ snapshot, selectedId, onSelect, pathMode, trackWindowMinute
         context.stroke();
       });
 
-      const debrisSample = (snapshot.debris_cloud || []).filter((_, index) => index % 8 === 0);
+      const debrisSample = (snapshot.debris_cloud || []).filter((_, index) => index % 6 === 0);
       debrisSample.forEach((item) => {
         const [debrisId, lat, lon] = item;
         const livePoint = liveDebrisPositions.get(debrisId) || { lat, lon };
         const point = projectGlobePoint(livePoint.lat, livePoint.lon, rotationLon, centerLat, radius * 1.02, cx, cy);
         if (!point.visible) return;
-        context.fillStyle = 'rgba(148,163,184,0.12)';
+        const previous = previousDebrisPositions.get(debrisId);
+        if (previous) {
+          const previousPoint = projectGlobePoint(previous.lat, previous.lon, rotationLon, centerLat, radius * 1.01, cx, cy);
+          if (previousPoint.visible) {
+            context.beginPath();
+            context.moveTo(previousPoint.x, previousPoint.y);
+            context.lineTo(point.x, point.y);
+            context.strokeStyle = 'rgba(148,163,184,0.12)';
+            context.lineWidth = 0.7;
+            context.stroke();
+          }
+        }
+        context.fillStyle = 'rgba(148,163,184,0.16)';
         context.fillRect(point.x, point.y, 1.2, 1.2);
       });
 
@@ -932,7 +1216,7 @@ function GlobeView({ snapshot, selectedId, onSelect, pathMode, trackWindowMinute
 
     frame = window.requestAnimationFrame(draw);
     return () => window.cancelAnimationFrame(frame);
-  }, [snapshot, selectedId, pathMode, trackWindowMinutes, selectedSatellite, displayTimestamp, liveSatellitePositions, liveDebrisPositions]);
+  }, [snapshot, previousSnapshot, selectedId, pathMode, trackWindowMinutes, selectedSatellite, displayTimestamp, liveSatellitePositions, liveDebrisPositions, previousDebrisPositions]);
 
   const handleClick = (event) => {
     const bounds = event.currentTarget.getBoundingClientRect();
@@ -1008,14 +1292,20 @@ function ConjunctionTable({ items, nowTimestamp, onSelect }) {
       </div>
       <div className="cdm-table__body">
         {items.map((item) => (
-          <button key={`${item.satellite_id}-${item.debris_id}-${item.tca}`} type="button" className={`cdm-row cdm-row--${item.risk_level.toLowerCase()}`} onClick={() => onSelect(item.satellite_id)}>
+          <button
+            key={`${item.satellite_id}-${item.debris_id}-${item.tca}`}
+            type="button"
+            className={`cdm-row cdm-row--${item.risk_level.toLowerCase()}`}
+            onClick={() => onSelect(item.satellite_id)}
+            title={item.maneuver_rationale || item.action_status}
+          >
             <span>{item.time_to_tca_min < 120 ? formatCountdown(item.tca, nowTimestamp) : formatIsoTime(item.tca)}</span>
             <span>{item.satellite_id}</span>
             <span>{item.debris_id}</span>
             <span style={{ color: riskColor(item.risk_level) }}>{formatDecimal(item.miss_distance_km, 3)} km</span>
             <span>{formatDecimal(item.relative_velocity_km_s, 2)} km/s</span>
             <span className="cdm-risk"><i style={{ background: riskColor(item.risk_level) }} />{item.risk_level}</span>
-            <span>{item.action_status}</span>
+            <span>{item.action_status}{item.verification_status ? ` | ${item.verification_status.replace(/_/g, ' ')}` : ''}</span>
           </button>
         ))}
       </div>
@@ -1039,21 +1329,27 @@ function FleetStatus({ satellites, selectedId, onSelect }) {
       {ordered.map((sat) => (
         <button key={sat.id} type="button" className={`sat-card ${selectedId === sat.id ? 'sat-card--selected' : ''} ${sat.active_threat_count > 0 ? 'sat-card--critical' : ''}`} onClick={() => onSelect(sat.id)}>
           <div className="sat-card__header">
-            <div className="sat-card__title"><i style={{ background: statusColor(sat.status) }} />{sat.id}</div>
+            <div>
+              <div className="sat-card__title"><i style={{ background: statusColor(sat.status) }} />{sat.id}</div>
+              <div className="sat-card__stage">{sat.maneuver_stage.replace(/_/g, ' ')}</div>
+            </div>
             <span>{sat.status}</span>
           </div>
           <div className="sat-card__grid">
             <span>ALT {formatDecimal(sat.alt_km, 1)} km</span><span>INC {formatDecimal(sat.inclination_deg, 1)} deg</span>
             <span>PER {formatDecimal(sat.period_min, 1)} min</span><span>ECC {formatDecimal(sat.eccentricity, 4)}</span>
             <span>RAAN {formatDecimal(sat.raan_deg, 1)} deg</span><span>DRIFT {formatDecimal(sat.drift_km, 2)} km</span>
+            <span>SPEED {formatDecimal(sat.speed_km_s, 3)} km/s</span><span>UPTIME {formatDecimal(sat.uptime_pct, 1)}%</span>
+            <span>DV LEFT {formatDecimal(sat.available_dv_km_s, 3)} km/s</span><span>SLOT {sat.station_keeping_state}</span>
           </div>
           <div className="sat-card__fuel">
             <div className="sat-card__fuelbar"><div style={{ width: `${sat.fuel_pct}%`, background: fuelTone(sat.fuel_pct) }} /></div>
             <span>FUEL {formatDecimal(sat.fuel_pct, 1)}%</span>
           </div>
           <div className="sat-card__footer">
-            <span>MASS {formatDecimal(sat.mass_kg, 1)} kg</span><span>DV {formatDecimal(sat.total_dv_km_s, 3)} km/s</span><span>BURNS {sat.burn_count}</span><span>THREATS {sat.active_threat_count}</span><span>{sat.current_contact_station}</span>
+            <span>MASS {formatDecimal(sat.mass_kg, 1)} kg</span><span>DV USED {formatDecimal(sat.total_dv_km_s, 3)} km/s</span><span>BURNS {sat.burn_count}</span><span>THREATS {sat.active_threat_count}</span><span>{sat.contact_state} | {sat.current_contact_station}</span><span>BLACKOUT ETA {sat.blackout_eta_min == null ? '--' : `${formatDecimal(sat.blackout_eta_min, 1)} min`}</span><span>NEXT {sat.next_burn_time ? formatIsoTime(sat.next_burn_time) : '--'}</span>
           </div>
+          <div className="sat-card__explain">{sat.maneuver_rationale || 'This satellite is inside its assigned orbit box and is being continuously monitored by the ACM.'}</div>
         </button>
       ))}
     </div>
@@ -1076,8 +1372,32 @@ function SelectedSatelliteDetail({ detail }) {
           <div className="sat-detail__id">{sat.id}</div>
           <div className="sat-detail__orbit">Orbit {formatDecimal(sat.alt_km, 1)} km | {formatDecimal(sat.inclination_deg, 1)} deg inc</div>
           <div className="sat-detail__slot">Assigned slot {formatDecimal(detail.assigned_slot.lat, 1)} deg, {formatDecimal(detail.assigned_slot.lon, 1)} deg</div>
+          <div className="sat-detail__slot">Stage {sat.maneuver_stage.replace(/_/g, ' ')} | Contact {detail.contact_state.state}</div>
         </div>
         <div className="sat-detail__status" style={{ color: statusColor(sat.status) }}>{sat.status}</div>
+      </div>
+
+      <div className="sat-detail__summary">
+        <div className="sat-detail__summary-card">
+          <span>Threat posture</span>
+          <strong>{detail.active_threats[0]?.risk_level || 'NOMINAL'}</strong>
+          <p>{detail.active_threats[0] ? `${formatDecimal(detail.active_threats[0].miss_distance_km, 3)} km miss expected near ${formatIsoTime(detail.active_threats[0].tca)}. Verified post-burn target is ${formatDecimal(detail.active_threats[0].before_after_miss_km?.after, 3)} km.` : 'No active conjunction is currently driving autonomous action for this spacecraft.'}</p>
+        </div>
+        <div className="sat-detail__summary-card">
+          <span>Recovery intent</span>
+          <strong>{sat.station_keeping_state}</strong>
+          <p>{formatDecimal(detail.station_keeping.drift_km, 2)} km drift relative to a {formatDecimal(detail.station_keeping.limit_km, 1)} km box. The ACM uses recovery burns to bring the satellite back inside its assigned mission slot.</p>
+        </div>
+        <div className="sat-detail__summary-card">
+          <span>Resource posture</span>
+          <strong>{formatDecimal(detail.fuel_budget.remaining_kg, 2)} kg fuel</strong>
+          <p>{formatDecimal(detail.fuel_budget.available_dv_km_s, 4)} km/s maneuver authority remains, while {formatDecimal(detail.fuel_budget.eol_reserve_dv_km_s, 4)} km/s is protected as end-of-life reserve.</p>
+        </div>
+        <div className="sat-detail__summary-card">
+          <span>Commandability</span>
+          <strong>{detail.contact_state.station || 'BLACKOUT'}</strong>
+          <p>{detail.contact_state.state === 'BLACKOUT' ? `No ground station currently has line of sight, so only pre-uploaded autonomy can act until contact returns in about ${detail.contact_state.contact_eta_min ?? '--'} minutes.` : `A ground station is currently in view, allowing verified uplink and maneuver supervision. Blackout is expected in about ${detail.contact_state.blackout_eta_min ?? '--'} minutes.`}</p>
+        </div>
       </div>
 
       <div className="sat-detail__columns">
@@ -1103,11 +1423,51 @@ function SelectedSatelliteDetail({ detail }) {
         </div>
 
         <div className="detail-block">
+          <div className="panel-label">Orbital Elements & Mission Meaning</div>
+          <div className="detail-grid">
+            <span>Inclination: {formatDecimal(sat.inclination_deg, 2)} deg</span><span>How tilted the orbit is relative to Earth.</span>
+            <span>RAAN: {formatDecimal(sat.raan_deg, 2)} deg</span><span>Where the orbital plane is oriented around Earth.</span>
+            <span>Eccentricity: {formatDecimal(sat.eccentricity, 5)}</span><span>How circular the orbit is. Near zero means almost circular.</span>
+            <span>Period: {formatDecimal(sat.period_min, 2)} min</span><span>Time taken to complete one orbit around Earth.</span>
+          </div>
+        </div>
+
+        <div className="detail-block">
           <div className="panel-label">Station Keeping</div>
           <div className="detail-grid">
             <span>Drift: {formatDecimal(detail.station_keeping.drift_km, 2)} km</span><span>Limit: {formatDecimal(detail.station_keeping.limit_km, 1)} km</span>
             <span>Status: {detail.station_keeping.status}</span><span>Uptime: {formatDecimal(detail.station_keeping.uptime_pct, 1)}%</span>
             <span>Blackout total: {formatDecimal(detail.station_keeping.blackout_elapsed_min, 1)} min</span><span>Last outage: {formatDecimal(detail.station_keeping.last_blackout_duration_min, 1)} min</span>
+            <span>RTN slot error</span><span>R {formatDecimal(sat.slot_error_vector_rtn.radial_km, 2)} | T {formatDecimal(sat.slot_error_vector_rtn.transverse_km, 2)} | N {formatDecimal(sat.slot_error_vector_rtn.normal_km, 2)} km</span>
+          </div>
+        </div>
+
+        <div className="detail-block">
+          <div className="panel-label">Live Contact & Queue</div>
+          <div className="detail-grid">
+            <span>Contact state: {detail.contact_state.state}</span><span>Station: {detail.contact_state.station || 'BLACKOUT'}</span>
+            <span>Queued burns: {detail.queued_maneuvers.length}</span><span>Next action: {detail.queued_maneuvers[0]?.burn_id || 'NONE'}</span>
+            <span>Queue reason</span><span>{detail.queued_maneuvers[0]?.reason || 'Nominal monitoring'}</span>
+            <span>Visibility horizon</span><span>{detail.contact_state.state === 'BLACKOUT' ? `Contact in ${detail.contact_state.contact_eta_min ?? '--'} min` : `Blackout in ${detail.contact_state.blackout_eta_min ?? '--'} min`}</span>
+          </div>
+        </div>
+
+        <div className="detail-block">
+          <div className="panel-label">Queued Maneuvers</div>
+          <div className="detail-list">
+            {detail.queued_maneuvers.length === 0 ? (
+              <div className="detail-list__row">
+                <span>No queued burns</span>
+                <span>Monitoring</span>
+                <span>The ACM is observing but not currently commanding a maneuver.</span>
+              </div>
+            ) : detail.queued_maneuvers.map((item) => (
+              <div key={`${item.burn_id}-${item.burn_time}`} className="detail-list__row detail-list__row--wide">
+                <span>{item.burn_id} | {formatIsoTime(item.burn_time)}</span>
+                <span>{formatDecimal(item.dv_km_s, 4)} km/s</span>
+                <span>{item.reason || item.action_status || 'Autonomous mission action'}{item.outcome_verified ? ' | verified' : ''}</span>
+              </div>
+            ))}
           </div>
         </div>
 
@@ -1137,7 +1497,7 @@ function SelectedSatelliteDetail({ detail }) {
               <div key={`${threat.debris_id}-${threat.tca}`} className="detail-list__row">
                 <span>{threat.debris_id} | {formatIsoTime(threat.tca)}</span>
                 <span style={{ color: riskColor(threat.risk_level) }}>{formatDecimal(threat.miss_distance_km, 3)} km</span>
-                <span>{threat.action_status}</span>
+                <span>{threat.action_status} | {threat.approach_direction} | after {formatDecimal(threat.before_after_miss_km?.after, 3)} km</span>
               </div>
             ))}
           </div>
@@ -1150,7 +1510,7 @@ function SelectedSatelliteDetail({ detail }) {
           {detail.maneuver_history.map((item, index) => (
             <div key={`${item.timestamp}-${index}`} className="detail-table__row">
               <span>{index + 1}</span><span>{formatIsoTime(item.timestamp)}</span><span>{item.burn_id}</span>
-              <span>{formatDecimal(item.dv_km_s, 4)} km/s</span><span>{formatDecimal(item.fuel_remaining_kg, 2)} kg</span><span>{item.reason || 'Scheduled'}</span>
+              <span>{formatDecimal(item.dv_km_s, 4)} km/s</span><span>{formatDecimal(item.fuel_remaining_kg, 2)} kg</span><span>{item.reason || 'Scheduled'} | {item.outcome_verified ? 'verified' : 'pending verification'}</span>
             </div>
           ))}
         </div>
@@ -1261,7 +1621,7 @@ function ExplainabilityPanel({ snapshot, selectedSatellite, detail }) {
         <h3>Current Autonomy Decision</h3>
         <p>
           {selectedSatellite
-            ? `${selectedSatellite.id} is currently ${selectedSatellite.status}.`
+            ? `${selectedSatellite.id} is currently ${selectedSatellite.status} with stage ${selectedSatellite.maneuver_stage.replace(/_/g, ' ')}.`
             : 'Select a satellite to inspect the current autonomy decision.'}
         </p>
         <div className="explain-metrics">
@@ -1275,6 +1635,8 @@ function ExplainabilityPanel({ snapshot, selectedSatellite, detail }) {
           </strong>
           <span>Approach vector</span>
           <strong>{primaryThreat?.approach_direction || '--'}</strong>
+          <span>Plain meaning</span>
+          <strong>{primaryThreat ? 'The ACM has identified a debris approach and is either monitoring it or preparing a corrective burn.' : 'No dangerous debris approach is active for this satellite right now.'}</strong>
         </div>
       </div>
 
@@ -1289,6 +1651,8 @@ function ExplainabilityPanel({ snapshot, selectedSatellite, detail }) {
           <strong>{selectedSatellite ? `${formatDecimal(selectedSatellite.reserve_dv_km_s, 4)} km/s` : '--'}</strong>
           <span>Current contact</span>
           <strong>{selectedSatellite?.current_contact_station || 'BLACKOUT'}</strong>
+          <span>What blackout means</span>
+          <strong>No ground station can currently see the spacecraft, so new commands cannot be uplinked until contact returns.</strong>
         </div>
       </div>
 
@@ -1303,6 +1667,8 @@ function ExplainabilityPanel({ snapshot, selectedSatellite, detail }) {
           <strong>{selectedSatellite ? `${formatDecimal(selectedSatellite.uptime_pct, 2)}%` : '--'}</strong>
           <span>Burn queue</span>
           <strong>{queued.length ? `${queued.length} scheduled` : 'No pending burns'}</strong>
+          <span>Why slot keeping matters</span>
+          <strong>Even after avoiding debris, the satellite must return to its assigned orbital box to preserve constellation uptime.</strong>
         </div>
       </div>
 
@@ -1317,6 +1683,8 @@ function ExplainabilityPanel({ snapshot, selectedSatellite, detail }) {
           <strong>{formatDecimal(snapshot?.metrics?.fleet_totals?.efficiency_ratio || 0, 2)} avoided/km/s</strong>
           <span>Recent execution</span>
           <strong>{detail?.maneuver_history?.[detail.maneuver_history.length - 1]?.burn_id || 'No burn history yet'}</strong>
+          <span>How to read this dashboard</span>
+          <strong>Map and globe show live motion, threat tables show risk, and the detail panel explains the physical reason behind each decision.</strong>
         </div>
       </div>
     </div>
@@ -1327,7 +1695,7 @@ function SatelliteLedger({ satellites, selectedId, onSelect }) {
   return (
     <div className="ledger-table">
       <div className="ledger-table__head">
-        <span>ID</span><span>Status</span><span>Alt</span><span>Speed</span><span>Inc</span><span>Ecc</span><span>RAAN</span><span>Fuel</span><span>Mass</span><span>Drift</span><span>Uptime</span><span>DV</span><span>Burns</span><span>Last</span><span>Next</span><span>Threats</span><span>Contact</span>
+        <span>ID</span><span>Status</span><span>Stage</span><span>Alt</span><span>Speed</span><span>Inc</span><span>Ecc</span><span>RAAN</span><span>Fuel</span><span>Mass</span><span>Drift</span><span>Uptime</span><span>DV Used</span><span>DV Left</span><span>Burns</span><span>Last</span><span>Next</span><span>Threats</span><span>Contact</span><span>Why</span>
       </div>
       <div className="ledger-table__body">
         {satellites.map((sat) => (
@@ -1339,6 +1707,7 @@ function SatelliteLedger({ satellites, selectedId, onSelect }) {
           >
             <span>{sat.id}</span>
             <span style={{ color: statusColor(sat.status) }}>{sat.status}</span>
+            <span>{sat.maneuver_stage.replace(/_/g, ' ')}</span>
             <span>{formatDecimal(sat.alt_km, 1)} km</span>
             <span>{formatDecimal(sat.speed_km_s, 3)} km/s</span>
             <span>{formatDecimal(sat.inclination_deg, 2)} deg</span>
@@ -1349,11 +1718,13 @@ function SatelliteLedger({ satellites, selectedId, onSelect }) {
             <span>{formatDecimal(sat.drift_km, 3)} km</span>
             <span>{formatDecimal(sat.uptime_pct, 2)}%</span>
             <span>{formatDecimal(sat.total_dv_km_s, 4)} km/s</span>
+            <span>{formatDecimal(sat.available_dv_km_s, 4)} km/s</span>
             <span>{sat.burn_count}</span>
             <span>{formatIsoTime(sat.last_burn_time)}</span>
             <span>{formatIsoTime(sat.next_burn_time)}</span>
             <span>{sat.active_threat_count}</span>
-            <span>{sat.current_contact_station}</span>
+            <span>{sat.contact_state} | {sat.current_contact_station}</span>
+            <span>{sat.maneuver_rationale || 'Nominal monitoring'}</span>
           </button>
         ))}
       </div>
@@ -1362,7 +1733,8 @@ function SatelliteLedger({ satellites, selectedId, onSelect }) {
 }
 
 export default function Dashboard() {
-  const { data: snapshot, loading, error, refresh } = useSnapshotPolling(1200);
+  const { data: snapshot, loading, error, refresh, connectionState } = useSnapshotPolling(900);
+  const previousSnapshotRef = useRef(null);
   const [selectedId, setSelectedId] = useState(null);
   const [detail, setDetail] = useState(null);
   const [playing, setPlaying] = useState(true);
@@ -1371,8 +1743,25 @@ export default function Dashboard() {
   const [pathMode, setPathMode] = useState('ALL');
   const [trackWindowMinutes, setTrackWindowMinutes] = useState(90);
   const [collisionFlash, setCollisionFlash] = useState(false);
+  const [resetting, setResetting] = useState(false);
+  const [presetLoading, setPresetLoading] = useState(false);
+  const [benchmarkLoading, setBenchmarkLoading] = useState(false);
+  const [benchmarkData, setBenchmarkData] = useState(null);
   const prevCollisions = useRef(0);
   const controlBusyRef = useRef(false);
+  const fps = useEstimatedFps();
+
+  useEffect(() => {
+    if (snapshot) {
+      previousSnapshotRef.current = snapshot;
+    }
+  }, [snapshot?.timestamp]);
+
+  useEffect(() => {
+    if (snapshot?.benchmark_summary?.results?.length) {
+      setBenchmarkData(snapshot.benchmark_summary);
+    }
+  }, [snapshot?.benchmark_summary]);
 
   useEffect(() => {
     if (!snapshot?.satellites?.length) return;
@@ -1400,28 +1789,32 @@ export default function Dashboard() {
     prevCollisions.current = collisions;
   }, [snapshot?.stats?.n_collisions]);
 
-  useEffect(() => {
-    if (!playing) return undefined;
-    const timer = window.setInterval(() => {
-      if (controlBusyRef.current) return;
-      controlBusyRef.current = true;
-      apiFetchJson('/api/simulate/control', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action: 'step', step_seconds: stepSize * speed }),
-      })
-        .then(() => refresh())
-        .catch(() => {})
-        .finally(() => {
-          controlBusyRef.current = false;
-        });
-    }, 900);
-    return () => window.clearInterval(timer);
-  }, [playing, speed, stepSize, refresh]);
-
   const liveClock = useLiveClock(snapshot?.timestamp, playing, speed);
   const displayTimestamp = liveClock?.toISOString?.() || snapshot?.timestamp;
   const selectedSatellite = useMemo(() => snapshot?.satellites?.find((sat) => sat.id === selectedId) || null, [snapshot, selectedId]);
+
+  const liveSatellitePositions = useMemo(() => {
+    const positions = new Map();
+    for (const satellite of snapshot?.satellites || []) {
+      positions.set(
+        satellite.id,
+        interpolateTrackPoint(snapshot?.ground_tracks?.[satellite.id], displayTimestamp, satellite.lat, satellite.lon),
+      );
+    }
+    return positions;
+  }, [snapshot, displayTimestamp]);
+
+  const liveDebrisPositions = useMemo(() => {
+    const positions = new Map();
+    for (const item of snapshot?.debris_cloud || []) {
+      const [debrisId, lat, lon] = item;
+      positions.set(
+        debrisId,
+        interpolateTrackPoint(snapshot?.debris_tracks?.[debrisId], displayTimestamp, lat, lon),
+      );
+    }
+    return positions;
+  }, [snapshot, displayTimestamp]);
 
   const postControl = async (payload) => {
     if (controlBusyRef.current) return;
@@ -1454,48 +1847,178 @@ export default function Dashboard() {
     await postControl({ action: 'speed', speed: next });
     setSpeed(next);
   };
+  const onResetDemo = async () => {
+    if (resetting) return;
+    setResetting(true);
+    try {
+      await apiFetchJson('/api/demo/reset', { method: 'POST' });
+      setDetail(null);
+      setSelectedId(null);
+      setPlaying(true);
+      setSpeed(1);
+      await refresh();
+    } finally {
+      setResetting(false);
+    }
+  };
+  const onLoadPreset = async (presetName) => {
+    if (presetLoading) return;
+    setPresetLoading(true);
+    try {
+      await apiFetchJson(`/api/demo/preset/${presetName}`, { method: 'POST' });
+      setDetail(null);
+      setSelectedId(null);
+      setPlaying(true);
+      await refresh();
+    } finally {
+      setPresetLoading(false);
+    }
+  };
+  const onRunBenchmark = async () => {
+    if (benchmarkLoading) return;
+    setBenchmarkLoading(true);
+    try {
+      const result = await apiFetchJson('/api/metrics/benchmark');
+      setBenchmarkData(result);
+      await refresh();
+    } finally {
+      setBenchmarkLoading(false);
+    }
+  };
 
-  if (loading && !snapshot) {
-    return <div className="mission-loading"><div className="mission-loading__orbit" /><div className="mission-loading__copy"><strong>ESTABLISHING TELEMETRY LINK...</strong><span>Initializing physics engine</span><span>Loading constellation data</span><span>Building spatial index</span></div></div>;
-  }
-  if (error && !snapshot) return <div className="mission-error">Unable to load ACM mission telemetry. Start the backend on port 8000 and the frontend will reconnect automatically.</div>;
+  const isInitialLoading = loading && !snapshot;
+  const isInitialError = error && !snapshot;
+  const isDataReady = !isInitialLoading && !isInitialError;
 
   return (
-    <div className="mission-shell">
+    <div className="mission-shell mission-shell--3d">
       <CollisionBanner visible={collisionFlash} />
-      <TopBar snapshot={snapshot} controlState={snapshot?.control_state} isPlaying={playing} speed={speed} stepSize={stepSize} onPause={onPause} onResume={onResume} onStep={onStep} onSpeed={onSpeed} />
-      <MissionControlDeck
-        speed={speed}
-        stepSize={stepSize}
-        pathMode={pathMode}
-        trackWindowMinutes={trackWindowMinutes}
-        onSetStepSize={setStepSize}
-        onSetPathMode={setPathMode}
-        onSetTrackWindow={setTrackWindowMinutes}
+      
+      {/* 3D Background Globe ALWAYS renders */}
+      <GlobeMap 
+        snapshot={snapshot}
+        selectedId={selectedId}
+        onSelect={setSelectedId}
+        liveSatellitePositions={liveSatellitePositions}
+        liveDebrisPositions={liveDebrisPositions}
       />
-      <div className="dashboard-layout">
-        <section className="dashboard-top">
-          <div className="dashboard-hero panel-surface"><GroundTrackMap snapshot={snapshot} selectedId={selectedId} onSelect={setSelectedId} pathMode={pathMode} trackWindowMinutes={trackWindowMinutes} displayTimestamp={displayTimestamp} /></div>
-          <div className="dashboard-globe panel-surface"><div className="panel-label">Earth Globe</div><GlobeView snapshot={snapshot} selectedId={selectedId} onSelect={setSelectedId} pathMode={pathMode} trackWindowMinutes={trackWindowMinutes} displayTimestamp={displayTimestamp} /></div>
-          <div className="dashboard-threat panel-surface"><BullseyePlot items={snapshot?.active_cdm_warnings || []} selectedSatellite={selectedSatellite} /><ConjunctionTable items={snapshot?.active_cdm_warnings || []} nowTimestamp={displayTimestamp} onSelect={setSelectedId} /></div>
-        </section>
-        <section className="dashboard-bottom">
-          <div className="panel-surface"><div className="panel-label">Fleet Status</div><FleetStatus satellites={snapshot?.satellites || []} selectedId={selectedId} onSelect={setSelectedId} /></div>
-          <div className="panel-surface"><div className="panel-label">Selected Satellite Detail</div><SelectedSatelliteDetail detail={detail} /></div>
-          <div className="panel-surface"><div className="panel-label">Fuel Matrix</div><FuelMatrix satellites={snapshot?.satellites || []} stats={snapshot?.stats} metrics={snapshot?.metrics?.fleet_totals} selectedId={selectedId} onSelect={setSelectedId} /></div>
-          <div className="panel-surface"><div className="panel-label">Maneuver Timeline</div><ManeuverTimeline snapshot={snapshot} satellites={snapshot?.satellites || []} /></div>
-        </section>
-        <section className="dashboard-briefing">
-          <div className="panel-surface">
-            <div className="panel-label">Decision Explainability</div>
-            <ExplainabilityPanel snapshot={snapshot} selectedSatellite={selectedSatellite} detail={detail} />
+
+      {isInitialLoading && (
+        <div className="hud-overlay" style={{ pointerEvents: 'auto', backgroundColor: 'rgba(2,7,18,0.7)', alignItems: 'center', justifyContent: 'center' }}>
+          <div className="mission-loading">
+            <div className="mission-loading__orbit" />
+            <div className="mission-loading__copy">
+              <strong>ESTABLISHING TELEMETRY LINK...</strong>
+              <span>Initializing physics engine</span>
+              <span>Loading constellation data</span>
+              <span>Building spatial index</span>
+            </div>
           </div>
-          <div className="panel-surface">
-            <div className="panel-label">Satellite Ledger</div>
-            <SatelliteLedger satellites={snapshot?.satellites || []} selectedId={selectedId} onSelect={setSelectedId} />
+        </div>
+      )}
+
+        {isInitialError && (
+          <div className="hud-overlay" style={{ pointerEvents: 'auto', backgroundColor: 'rgba(2,7,18,0.7)', alignItems: 'center', justifyContent: 'center' }}>
+            <div className="mission-error__card glass-panel">
+              <strong>{connectionLabel(connectionState)}</strong>
+              <span style={{ marginBottom: '12px', display: 'block' }}>
+                Unable to load ACM mission telemetry from port 8000. The official judge path is <code>http://localhost:8000</code>.
+              </span>
+              <div style={{ display: 'flex', gap: '10px', justifyContent: 'center', flexWrap: 'wrap' }}>
+                <button type="button" onClick={() => refresh().catch(() => {})}>Retry Link</button>
+                <a
+                  href="http://localhost:8000"
+                  target="_blank"
+                  rel="noreferrer"
+                  style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    minHeight: '44px',
+                    padding: '0 16px',
+                    borderRadius: '14px',
+                    textDecoration: 'none',
+                    color: 'var(--text)',
+                    background: 'rgba(255,255,255,0.06)',
+                    border: '1px solid rgba(255,255,255,0.08)',
+                  }}
+                >
+                  Open Official App
+                </a>
+              </div>
+            </div>
           </div>
-        </section>
+        )}
+
+      {/* Glassmorphic HUD Overlays */}
+      {isDataReady && (
+      <div className="hud-overlay">
+        <TopBar
+          snapshot={snapshot}
+          controlState={snapshot?.control_state}
+          connectionState={connectionState}
+          isPlaying={playing}
+          speed={speed}
+          stepSize={stepSize}
+          resetting={resetting}
+          onPause={onPause}
+          onResume={onResume}
+          onStep={onStep}
+          onSpeed={onSpeed}
+          onResetDemo={onResetDemo}
+        />
+      {connectionState === 'backend unavailable' ? (
+        <div className="connection-alert connection-alert--backend-unavailable">
+          Backend unavailable. Start the ACM service on port 8000 or use Reset Demo once it is back online.
+        </div>
+      ) : null}
+
+        <OverviewBand snapshot={snapshot} selectedSatellite={selectedSatellite} detail={detail} />
+
+        <div className="hud-side-panels">
+          <div className="hud-left">
+            <div className="panel-surface glass-panel">
+              <PanelHeader
+                title="Threat Assessment"
+                subtitle="Live conjunctions and highest-risk encounters."
+                meta={<span>{snapshot?.stats?.n_critical || 0} critical</span>}
+              />
+              <ConjunctionTable items={snapshot?.active_cdm_warnings || []} nowTimestamp={displayTimestamp} onSelect={setSelectedId} />
+              <BullseyePlot items={snapshot?.active_cdm_warnings || []} selectedSatellite={selectedSatellite} />
+            </div>
+            
+            <div className="panel-surface glass-panel">
+               <PanelHeader title="Fleet Status" meta={<span>{snapshot?.satellites?.length || 0} tracked</span>} />
+               <FleetStatus satellites={snapshot?.satellites || []} selectedId={selectedId} onSelect={setSelectedId} />
+            </div>
+          </div>
+
+          <div className="hud-right">
+             <div className="panel-surface glass-panel">
+              <PanelHeader title="Selected Detail" meta={<span>{selectedSatellite?.id || 'No selection'}</span>} />
+              <SelectedSatelliteDetail detail={detail} />
+            </div>
+            <div className="panel-surface glass-panel">
+              <PanelHeader title="Mission Control" subtitle="Demo controls & playback" />
+              <MissionControlDeck
+                speed={speed}
+                stepSize={stepSize}
+                pathMode={pathMode}
+                trackWindowMinutes={trackWindowMinutes}
+                activePreset={snapshot?.scenario?.preset}
+                presetLoading={presetLoading}
+                benchmarkLoading={benchmarkLoading}
+                onSetStepSize={setStepSize}
+                onSetPathMode={setPathMode}
+                onSetTrackWindow={setTrackWindowMinutes}
+                onLoadPreset={onLoadPreset}
+                onRunBenchmark={onRunBenchmark}
+              />
+            </div>
+          </div>
+        </div>
       </div>
+      )}
     </div>
   );
 }

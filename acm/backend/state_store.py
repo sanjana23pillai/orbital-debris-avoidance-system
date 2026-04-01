@@ -2,6 +2,8 @@
 Central state store for the simulation.
 Maintains satellite dict + debris numpy matrix for dual access patterns.
 """
+import asyncio
+import time
 import numpy as np
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -39,6 +41,7 @@ class StateStore:
     """In-memory state store for all simulation objects."""
 
     def __init__(self) -> None:
+        self.sim_start_time: float = 0.0
         self.satellites: dict[str, Satellite] = {}
         self.debris_ids: list[str] = []
         self.debris_states: Optional[np.ndarray] = None  # shape (N, 6)
@@ -53,12 +56,51 @@ class StateStore:
             "speed": 1,
             "last_action": "init",
         }
+        self.demo_context: dict = {
+            "preset": "critical_conjunction",
+            "title": "Critical Conjunction",
+            "description": "Seeded mission with an imminent critical debris encounter.",
+        }
+        self.benchmark_cache: dict = {}
+        self.advance_lock = asyncio.Lock()
+        self.background_task = None
+        self.wallclock_epoch_s: float = time.perf_counter()
+        self.last_motion_wallclock_s: float = self.wallclock_epoch_s
+
+    def reset(self, last_action: str = "reset") -> None:
+        """Return the store to a deterministic empty mission state."""
+        self.sim_start_time = 0.0
+        self.satellites.clear()
+        self.debris_ids = []
+        self.debris_states = None
+        self.sim_time = 0.0
+        self.cdm_warnings = []
+        self.collision_log = []
+        self.maneuver_log = []
+        self.event_log = []
+        self.metrics_history = []
+        self.control_state = {
+            "paused": False,
+            "speed": 1,
+            "last_action": last_action,
+        }
+        self.demo_context = {
+            "preset": "critical_conjunction",
+            "title": "Critical Conjunction",
+            "description": "Seeded mission with an imminent critical debris encounter.",
+        }
+        self.benchmark_cache = {}
+        now = time.perf_counter()
+        self.wallclock_epoch_s = now
+        self.last_motion_wallclock_s = now
 
     def update_from_telemetry(self, timestamp: str, objects: list[dict]) -> None:
         """Ingest telemetry batch. Update both dict and matrix."""
         self.sim_time = datetime.fromisoformat(
             timestamp.replace("Z", "+00:00")
         ).timestamp()
+        if self.sim_start_time <= 0.0:
+            self.sim_start_time = self.sim_time
 
         new_debris_states = []
         new_debris_ids = []

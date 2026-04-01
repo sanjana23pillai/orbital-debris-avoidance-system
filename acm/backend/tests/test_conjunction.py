@@ -6,7 +6,7 @@ import os
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
 from backend.config import MU, RE, D_CRIT
-from backend.conjunction.detector import detect_conjunctions
+from backend.conjunction.detector import _approach_direction_rtn, detect_conjunctions
 
 
 def test_head_on_collision():
@@ -58,6 +58,37 @@ def test_empty_inputs():
     """Empty inputs should return empty list."""
     cdms = detect_conjunctions([], np.empty((0, 6)), [], np.empty((0, 6)), 0.0)
     assert cdms == [], "Empty inputs should return empty list"
+
+
+def test_detect_conjunction_exposes_rtn_geometry():
+    alt = 400.0
+    r = RE + alt
+    v = np.sqrt(MU / r)
+
+    sat_states = np.array([[r, 0.0, 0.0, 0.0, v, 0.0]])
+    debris_states = np.array([[r + 0.02, 0.5, 0.03, 0.0, v - 0.001, 0.0]])
+
+    cdms = detect_conjunctions(
+        ["SAT-RTN"],
+        sat_states,
+        ["DEB-RTN"],
+        debris_states,
+        sim_time=0.0,
+        horizon=1200.0,
+    )
+
+    if cdms:
+        cdm = cdms[0]
+        assert cdm.relative_position_rtn.shape == (3,)
+        assert cdm.relative_velocity_rtn.shape == (3,)
+        assert cdm.approach_direction_rtn in {"PROGRADE", "RETROGRADE", "RADIAL", "ANTI-RAD", "NORMAL+", "NORMAL-", "UNKNOWN"}
+
+
+def test_approach_direction_uses_incoming_rtn_velocity():
+    assert _approach_direction_rtn(np.array([0.0, -1.0, 0.0])) == "PROGRADE"
+    assert _approach_direction_rtn(np.array([0.0, 1.0, 0.0])) == "RETROGRADE"
+    assert _approach_direction_rtn(np.array([-2.0, 0.0, 0.0])) == "RADIAL"
+    assert _approach_direction_rtn(np.array([0.0, 0.0, -3.0])) == "NORMAL+"
 
 
 if __name__ == "__main__":

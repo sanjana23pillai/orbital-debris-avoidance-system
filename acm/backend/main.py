@@ -1,18 +1,74 @@
 """
-FastAPI application — Autonomous Constellation Manager.
-Exposes 4 endpoints on port 8000.
+FastAPI application for the Autonomous Constellation Manager.
+Serves the ACM APIs and the built frontend on port 8000.
 """
+import asyncio
+import time
+from contextlib import asynccontextmanager
+
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.staticfiles import StaticFiles
 from fastapi.responses import JSONResponse
+from fastapi.staticfiles import StaticFiles
+
+from backend.api import control, demo, maneuver, metrics, satellite_detail, simulate, telemetry, visualization, cdm
+from backend.mission_orchestrator import initialize_seeded_demo
 from backend.state_store import StateStore
-from backend.api import telemetry, maneuver, simulate, visualization, cdm, satellite_detail, metrics, control
+
+store = StateStore()
+
+
+async def _mission_clock() -> None:
+    """Backend-authoritative mission clock for the official :8000 judge path."""
+    from backend.api.simulate import advance_simulation
+
+    while True:
+        await asyncio.sleep(0.5)
+        now = time.perf_counter()
+        elapsed = max(0.0, now - store.last_motion_wallclock_s)
+        store.last_motion_wallclock_s = now
+        if store.control_state.get("paused", False):
+            continue
+        speed = max(1, int(store.control_state.get("speed", 1)))
+        step_seconds = elapsed * speed
+        if step_seconds < 0.05:
+            continue
+        try:
+            await advance_simulation(step_seconds)
+        except Exception as exc:  # pragma: no cover - runtime guard
+            print(f"[CLOCK] background simulation error: {exc}")
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    """Seed simulation state and manage the authoritative mission clock."""
+    summary = initialize_seeded_demo(store, reason="startup", horizon=21600.0)
+    now = time.perf_counter()
+    store.wallclock_epoch_s = now
+    store.last_motion_wallclock_s = now
+    print(
+        "[STARTUP] Demo ready: "
+        f"{summary['critical_cdms']} CRITICAL, {summary['warning_cdms']} WARNING, "
+        f"{summary['queued_evasions']} EVASIONS QUEUED"
+    )
+    store.background_task = asyncio.create_task(_mission_clock())
+    try:
+        yield
+    finally:
+        task = getattr(store, "background_task", None)
+        if task is not None:
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+
 
 app = FastAPI(
     title="Autonomous Constellation Manager",
-    description="NSH 2026 — Orbital Debris Avoidance System",
+    description="NSH 2026 - Orbital Debris Avoidance System",
     default_response_class=JSONResponse,
+    lifespan=lifespan,
 )
 
 app.add_middleware(
@@ -30,10 +86,6 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# Global state store
-store = StateStore()
-
-# Initialize sub-routers with state store reference
 telemetry.init(store)
 maneuver.init(store)
 simulate.init(store)
@@ -42,6 +94,7 @@ cdm.init(store)
 satellite_detail.init(store)
 metrics.init(store)
 control.init(store)
+demo.init(store)
 
 app.include_router(telemetry.router)
 app.include_router(maneuver.router)
@@ -51,40 +104,9 @@ app.include_router(cdm.router)
 app.include_router(satellite_detail.router)
 app.include_router(metrics.router)
 app.include_router(control.router)
+app.include_router(demo.router)
 
-
-@app.on_event("startup")
-async def startup_seed():
-    """Seed simulation data and run initial conjunction detection on startup."""
-    from backend.seed import seed_data
-    seed_data(store)
-
-    # Run conjunction detection so CDM warnings populate immediately
-    from backend.conjunction.detector import detect_conjunctions
-    if store.debris_states is not None and len(store.satellites) > 0:
-        sat_states = store.get_all_satellite_states()
-        sat_ids = store.get_satellite_ids()
-        # Use a shorter horizon (6 hours) for startup speed
-        cdms = detect_conjunctions(
-            sat_ids, sat_states,
-            store.debris_ids, store.debris_states,
-            store.sim_time,
-            horizon=21600.0,  # 6 hours
-        )
-        store.cdm_warnings = cdms
-        n_crit = sum(1 for c in cdms if c.risk_level == "CRITICAL")
-        n_warn = sum(1 for c in cdms if c.risk_level == "WARNING")
-        store.log_event(
-            kind="startup",
-            severity="info",
-            summary=f"Startup conjunction scan complete: {n_crit} critical, {n_warn} warning",
-        )
-        store.record_metrics_snapshot()
-        print(f"[STARTUP] Conjunction scan complete: {n_crit} CRITICAL, {n_warn} WARNING")
-
-
-# Serve frontend static files (must be last — catches all unmatched routes)
 try:
     app.mount("/", StaticFiles(directory="frontend/dist", html=True), name="frontend")
 except Exception:
-    pass  # Frontend not built yet during development
+    pass
